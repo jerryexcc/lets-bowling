@@ -1,23 +1,31 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useLiff } from './composables/useLiff'
 import { createInitialBall, createInitialPins, renderScene } from './game/renderer'
 import { isRollFinished, stepPhysics } from './game/engine'
+import { calculateFrames, getTotalScore, isGameOver, TOTAL_FRAMES } from './game/scoring'
 
 const { isReady, isInClient, userName, initLiff, sendScoreMessage } = useLiff()
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
-const knockedCount = ref(0)
-const hintText = ref('向上滑動丟出保齡球！')
+const rolls = ref<number[]>([])
+const currentFrame = ref(1)
+const rollInFrame = ref(1)
+const hintText = ref('第 1 局 第 1 球：向上滑動！')
+const gameFinished = ref(false)
+const sendStatus = ref('')
 
 let pins = createInitialPins()
 let ball = createInitialBall()
+let standingBeforeRoll = 10
 let rafId = 0
 let lastTime = 0
-
-// 手指滑動記錄
 let pointerStart: { x: number; y: number; t: number } | null = null
 let hasThrown = false
+let waitingNext = false
+
+const frames = computed(() => calculateFrames(rolls.value))
+const totalScore = computed(() => getTotalScore(frames.value))
 
 const drawFrame = () => {
   const canvas = canvasRef.value
@@ -38,20 +46,69 @@ const drawFrame = () => {
   renderScene(ctx, rect.width, rect.height, pins, ball)
 }
 
+const handleRollComplete = () => {
+  waitingNext = true
+  const remainingPins = pins.filter((p) => !p.fallen).length
+  const knockedThisRoll = standingBeforeRoll - remainingPins
+
+  rolls.value = [...rolls.value, knockedThisRoll]
+
+  if (knockedThisRoll === 10 && rollInFrame.value === 1) {
+    hintText.value = 'STRIKE！全倒 🎉'
+  } else if (remainingPins === 0) {
+    hintText.value = 'SPARE！補中 👏'
+  } else if (ball.inGutter) {
+    hintText.value = '洗溝了！'
+  } else {
+    hintText.value = `擊倒 ${knockedThisRoll} 支球瓶`
+  }
+
+  if (isGameOver(rolls.value)) {
+    setTimeout(() => {
+      gameFinished.value = true
+      waitingNext = false
+    }, 1000)
+    return
+  }
+
+  setTimeout(() => {
+    const isLastFrame = currentFrame.value === TOTAL_FRAMES
+    const shouldResetAllPins =
+      remainingPins === 0 ||
+      (!isLastFrame && rollInFrame.value === 2) ||
+      (isLastFrame && knockedThisRoll === 10)
+
+    if (shouldResetAllPins) {
+      pins = createInitialPins()
+      standingBeforeRoll = 10
+    } else {
+      // 只移除倒下的球瓶，保留沒倒的讓你補球
+      pins = pins.filter((p) => !p.fallen)
+      standingBeforeRoll = pins.length
+    }
+
+    if (!isLastFrame && (rollInFrame.value === 2 || knockedThisRoll === 10)) {
+      currentFrame.value += 1
+      rollInFrame.value = 1
+    } else {
+      rollInFrame.value += 1
+    }
+
+    ball = createInitialBall()
+    hasThrown = false
+    waitingNext = false
+    hintText.value = `第 ${currentFrame.value} 局 第 ${rollInFrame.value} 球：向上滑動！`
+  }, 1200)
+}
+
 const loop = (now: number) => {
   const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016
   lastTime = now
 
   stepPhysics(ball, pins, dt)
-  knockedCount.value = pins.filter((p) => p.fallen).length
 
-  if (hasThrown && isRollFinished(ball, pins)) {
-    hintText.value =
-      knockedCount.value === 10
-        ? 'STRIKE！全倒 🎉'
-        : ball.inGutter
-          ? '洗溝了！再試一次'
-          : `擊倒 ${knockedCount.value} 支球瓶！`
+  if (hasThrown && !waitingNext && isRollFinished(ball, pins)) {
+    handleRollComplete()
   }
 
   drawFrame()
@@ -59,19 +116,18 @@ const loop = (now: number) => {
 }
 
 const onPointerDown = (e: PointerEvent) => {
-  if (hasThrown) return
+  if (hasThrown || waitingNext || gameFinished.value) return
   pointerStart = { x: e.clientX, y: e.clientY, t: performance.now() }
 }
 
 const onPointerUp = (e: PointerEvent) => {
-  if (!pointerStart || hasThrown) return
+  if (!pointerStart || hasThrown || waitingNext || gameFinished.value) return
 
   const dx = e.clientX - pointerStart.x
-  const dy = pointerStart.y - e.clientY // 往上滑為正
+  const dy = pointerStart.y - e.clientY
   const dt = Math.max((performance.now() - pointerStart.t) / 1000, 0.05)
   pointerStart = null
 
-  // 滑動距離太短就不算丟球
   if (dy < 30) return
 
   const speed = Math.min(Math.max((dy / dt) * 0.045, 28), 68)
@@ -84,20 +140,28 @@ const onPointerUp = (e: PointerEvent) => {
   hintText.value = '滾動中...'
 }
 
-const resetRound = () => {
+const restartGame = () => {
+  rolls.value = []
+  currentFrame.value = 1
+  rollInFrame.value = 1
+  gameFinished.value = false
+  sendStatus.value = ''
   pins = createInitialPins()
   ball = createInitialBall()
-  knockedCount.value = 0
+  standingBeforeRoll = 10
   hasThrown = false
-  pointerStart = null
-  hintText.value = '向上滑動丟出保齡球！'
+  waitingNext = false
+  hintText.value = '第 1 局 第 1 球：向上滑動！'
 }
 
-const handleTestSend = async () => {
+const handleSendScore = async () => {
   try {
-    await sendScoreMessage(knockedCount.value)
+    const res = await sendScoreMessage(totalScore.value)
+    sendStatus.value = res.sent
+      ? '已傳送戰績給秘書！'
+      : `非 LINE 環境，已複製：${res.text}`
   } catch (err) {
-    console.error(err)
+    sendStatus.value = '傳送失敗，請確認 LIFF 權限'
   }
 }
 
@@ -123,16 +187,26 @@ onUnmounted(() => {
 
     <header class="hud">
       <div class="hud-info">
-        <strong>Let's Bowling（{{ knockedCount }} / 10）</strong>
+        <strong>第 {{ currentFrame }} / {{ TOTAL_FRAMES }} 局｜總分 {{ totalScore }}</strong>
         <span v-if="isReady">{{ userName }}（{{ isInClient ? 'LINE' : 'Web' }}）</span>
       </div>
-      <div class="hud-actions">
-        <button class="hud-btn" @click="resetRound">重擺</button>
-        <button class="hud-btn" @click="handleTestSend">回傳</button>
-      </div>
+      <button class="hud-btn" @click="restartGame">重來</button>
     </header>
 
-    <div class="hint">{{ hintText }}</div>
+    <div v-if="!gameFinished" class="hint">{{ hintText }}</div>
+
+    <!-- 結算視窗 -->
+    <section v-if="gameFinished" class="modal-backdrop">
+      <div class="modal-card">
+        <h2>比賽結束 🎳</h2>
+        <p class="final-score">{{ totalScore }} 分</p>
+        <div class="modal-actions">
+          <button class="btn-primary" @click="handleSendScore">回傳戰績給秘書</button>
+          <button class="btn-secondary" @click="restartGame">再來一局</button>
+        </div>
+        <p v-if="sendStatus" class="send-status">{{ sendStatus }}</p>
+      </div>
+    </section>
   </main>
 </template>
 
@@ -173,13 +247,8 @@ onUnmounted(() => {
   font-size: 14px;
 }
 
-.hud-actions {
-  display: flex;
-  gap: 8px;
-  pointer-events: auto;
-}
-
 .hud-btn {
+  pointer-events: auto;
   padding: 6px 12px;
   border: none;
   border-radius: 8px;
@@ -194,8 +263,69 @@ onUnmounted(() => {
   left: 0;
   right: 0;
   text-align: center;
-  color: rgba(248, 250, 252, 0.85);
+  color: rgba(248, 250, 252, 0.9);
   font-size: 15px;
   pointer-events: none;
+}
+
+.modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 320px;
+  background: #1e293b;
+  color: #f8fafc;
+  border-radius: 16px;
+  padding: 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.final-score {
+  font-size: 36px;
+  font-weight: 700;
+  color: #60a5fa;
+  margin: 0;
+}
+
+.modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.btn-primary,
+.btn-secondary {
+  padding: 10px 16px;
+  border: none;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.btn-primary {
+  background: #06c755;
+  color: #fff;
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+}
+
+.send-status {
+  font-size: 13px;
+  color: #cbd5e1;
+  margin: 0;
 }
 </style>
