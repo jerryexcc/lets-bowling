@@ -23,6 +23,7 @@ let lastTime = 0
 let pointerStart: { x: number; y: number; t: number } | null = null
 let hasThrown = false
 let waitingNext = false
+let nextStepTimer: ReturnType<typeof setTimeout> | null = null
 
 const frames = computed(() => calculateFrames(rolls.value))
 const totalScore = computed(() => getTotalScore(frames.value))
@@ -48,6 +49,8 @@ const drawFrame = () => {
 
 const handleRollComplete = () => {
   waitingNext = true
+  hasThrown = false // ★ 關鍵：馬上標記處理完畢，避免 loop 重複觸發累加
+
   const remainingPins = pins.filter((p) => !p.fallen).length
   const knockedThisRoll = standingBeforeRoll - remainingPins
 
@@ -64,14 +67,15 @@ const handleRollComplete = () => {
   }
 
   if (isGameOver(rolls.value)) {
-    setTimeout(() => {
+    nextStepTimer = setTimeout(() => {
       gameFinished.value = true
       waitingNext = false
+      nextStepTimer = null
     }, 1000)
     return
   }
 
-  setTimeout(() => {
+  nextStepTimer = setTimeout(() => {
     const isLastFrame = currentFrame.value === TOTAL_FRAMES
     const shouldResetAllPins =
       remainingPins === 0 ||
@@ -82,7 +86,6 @@ const handleRollComplete = () => {
       pins = createInitialPins()
       standingBeforeRoll = 10
     } else {
-      // 只移除倒下的球瓶，保留沒倒的讓你補球
       pins = pins.filter((p) => !p.fallen)
       standingBeforeRoll = pins.length
     }
@@ -95,8 +98,8 @@ const handleRollComplete = () => {
     }
 
     ball = createInitialBall()
-    hasThrown = false
     waitingNext = false
+    nextStepTimer = null
     hintText.value = `第 ${currentFrame.value} 局 第 ${rollInFrame.value} 球：向上滑動！`
   }, 1200)
 }
@@ -141,6 +144,10 @@ const onPointerUp = (e: PointerEvent) => {
 }
 
 const restartGame = () => {
+  if (nextStepTimer) {
+    clearTimeout(nextStepTimer)
+    nextStepTimer = null
+  }
   rolls.value = []
   currentFrame.value = 1
   rollInFrame.value = 1
@@ -173,6 +180,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   cancelAnimationFrame(rafId)
+  if (nextStepTimer) {
+    clearTimeout(nextStepTimer)
+  }
 })
 </script>
 
